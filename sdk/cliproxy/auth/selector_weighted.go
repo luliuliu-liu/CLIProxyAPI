@@ -39,14 +39,25 @@ type weightedReservation struct {
 // pickWithAffinityReservation normalizes weighted candidates and defers accounting
 // until the local binding completes. Other fallback selectors keep their behavior.
 func (s *SessionAffinitySelector) pickWithAffinityReservation(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, bound *Auth, reservation **weightedReservation) (*Auth, error) {
-	weighted, ok := s.fallback.(*WeightedRoundRobinSelector)
+	weighted, ok := unwrapNativeProtocolPreference(s.fallback).(*WeightedRoundRobinSelector)
 	if !ok {
 		if bound != nil {
 			return bound, nil
 		}
 		return s.fallback.Pick(ctx, provider, model, opts, auths)
 	}
-	picked, pending, errPick := weighted.reserveForRequest(ctx, provider, model, opts, auths, bound)
+	// A native-protocol preference layer between affinity and the weighted base
+	// narrows fresh selections to the same-family subset; bound traffic keeps
+	// the full peer list so its credit compensation is unchanged.
+	candidates := auths
+	filtered := false
+	if pref, wrapped := s.fallback.(*NativeProtocolPreferenceSelector); wrapped && bound == nil {
+		candidates, filtered = pref.preferredAuths(nativeProtocolRouteModel(ctx, model), opts, auths)
+	}
+	picked, pending, errPick := weighted.reserveForRequest(ctx, provider, model, opts, candidates, bound)
+	if filtered && errPick != nil && (isAuthNotFoundError(errPick) || isAuthUnavailableError(errPick)) {
+		picked, pending, errPick = weighted.reserveForRequest(ctx, provider, model, opts, auths, bound)
+	}
 	*reservation = pending
 	return picked, errPick
 }

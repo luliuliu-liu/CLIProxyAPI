@@ -56,11 +56,11 @@ type WeightedRoundRobinSelector struct {
 // UnwrapWeightedRoundRobinSelector extracts the underlying *WeightedRoundRobinSelector
 // from a bare selector or a SessionAffinitySelector wrapper.
 func UnwrapWeightedRoundRobinSelector(selector Selector) *WeightedRoundRobinSelector {
-	if weighted, ok := selector.(*WeightedRoundRobinSelector); ok {
+	if weighted, ok := unwrapNativeProtocolPreference(selector).(*WeightedRoundRobinSelector); ok {
 		return weighted
 	}
 	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
-		if weighted, okFallback := affinity.fallback.(*WeightedRoundRobinSelector); okFallback {
+		if weighted, okFallback := unwrapNativeProtocolPreference(affinity.fallback).(*WeightedRoundRobinSelector); okFallback {
 			return weighted
 		}
 	}
@@ -75,8 +75,13 @@ type smoothWeightedState struct {
 
 type weightedSelectorStateModelKey struct{}
 
+// selectorRotationNamespaceKey separates round-robin cursors when a wrapper
+// narrows the candidate pool (for example per protocol family), so picks from
+// one subset never reset another subset's rotation on the same provider:model ring.
+type selectorRotationNamespaceKey struct{}
+
 func withWeightedSelectorStateModel(ctx context.Context, selector Selector, routeModel string) context.Context {
-	if _, ok := selector.(*WeightedRoundRobinSelector); !ok || strings.TrimSpace(routeModel) == "" {
+	if _, ok := unwrapNativeProtocolPreference(selector).(*WeightedRoundRobinSelector); !ok || strings.TrimSpace(routeModel) == "" {
 		return ctx
 	}
 	return context.WithValue(ctx, weightedSelectorStateModelKey{}, routeModel)
@@ -1041,6 +1046,11 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
 	key := provider + ":" + canonicalModelLookupKey(model)
+	if ctx != nil {
+		if ns, ok := ctx.Value(selectorRotationNamespaceKey{}).(string); ok && ns != "" {
+			key += "\x00" + ns
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lastPicked == nil {
@@ -1924,7 +1934,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if isCountTokensOperationMetadata(opts.Metadata) {
 		now := time.Now()
 		availabilityCandidates := auths
-		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
+		if _, weighted := unwrapNativeProtocolPreference(s.fallback).(*WeightedRoundRobinSelector); weighted {
 			availabilityCandidates = positiveWeightAuths(auths)
 		}
 		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
@@ -1996,7 +2006,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	now := s.now()
 	availabilityCandidates := auths
-	if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
+	if _, weighted := unwrapNativeProtocolPreference(s.fallback).(*WeightedRoundRobinSelector); weighted {
 		availabilityCandidates = positiveWeightAuths(auths)
 	}
 	if primaryID == "" {
@@ -2606,7 +2616,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return nil
 		}
 		freshAvailable, freshAvailability, freshTransient, errRefresh := liveEval.refreshCandidates(checkNow)
-		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
+		if _, weighted := unwrapNativeProtocolPreference(s.fallback).(*WeightedRoundRobinSelector); weighted {
 			freshAvailability = positiveWeightAuths(freshAvailability)
 			freshAvailable = positiveWeightAuths(freshAvailable)
 		}
@@ -3254,7 +3264,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	}
 
 	availabilityCandidates := auths
-	if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
+	if _, weighted := unwrapNativeProtocolPreference(s.fallback).(*WeightedRoundRobinSelector); weighted {
 		availabilityCandidates = positiveWeightAuths(auths)
 	}
 	now := time.Now()

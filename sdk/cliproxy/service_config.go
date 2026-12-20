@@ -137,6 +137,9 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 	default:
 		selector = &coreauth.RoundRobinSelector{}
 	}
+	// Same-protocol-family preference sits below affinity so established session
+	// bindings and explicit pins keep winning over the family tie-break.
+	selector = coreauth.NewNativeProtocolPreferenceSelector(selector)
 	if state.sessionAffinity {
 		subagents := state.sessionAffinitySubagents
 		selector = coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{

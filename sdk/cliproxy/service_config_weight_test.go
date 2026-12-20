@@ -16,8 +16,10 @@ func TestWeightedRoundRobinRoutingSelector(t *testing.T) {
 	if state.strategy != "weighted-round-robin" {
 		t.Fatalf("strategy = %q, want weighted-round-robin", state.strategy)
 	}
-	if _, ok := newRoutingSelector(state).(*coreauth.WeightedRoundRobinSelector); !ok {
-		t.Fatalf("selector type = %T, want *auth.WeightedRoundRobinSelector", newRoutingSelector(state))
+	// The weighted strategy is wrapped by the native-protocol preference layer;
+	// unwrap to confirm the weighted selector is still present in the chain.
+	if coreauth.UnwrapWeightedRoundRobinSelector(newRoutingSelector(state)) == nil {
+		t.Fatalf("selector chain = %T, want a wrapped *auth.WeightedRoundRobinSelector", newRoutingSelector(state))
 	}
 }
 

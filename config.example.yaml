@@ -199,6 +199,16 @@ access:
 # Routing strategy for selecting credentials when multiple match.
 routing:
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
+  # Same-protocol-family tie-break (always on): when several providers serve the same
+  # model at the same priority, a request prefers providers whose upstream protocol
+  # family matches its entry protocol — Claude requests prefer Claude-line upstreams
+  # (claude, kimi in Claude mode); OpenAI chat/Responses requests prefer OpenAI-line
+  # upstreams (codex, xai, generic OpenAI-compatible); Gemini requests prefer
+  # gemini/antigravity. Copilot credentials are matched by the requested model (Claude
+  # models count as Claude-line); Vertex credentials with "interactions: true" count as
+  # Interactions. Priority tiers still win first, established session bindings and
+  # explicit pins are never displaced, and the full pool is used when no same-family
+  # credential is available. Home mode dispatch is unaffected.
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.
   # Sticky requests (including inherited and LCP bindings) also consume weighted credits

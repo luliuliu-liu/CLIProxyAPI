@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -51,6 +52,13 @@ type authScheduler struct {
 	authGenerations     map[string]scheduledGenerationMeta
 	mixedCursors        map[string]int
 	mixedWeightedStates map[string]*smoothWeightedState
+	// nativePreference mirrors whether the selector chain carries the
+	// native-protocol preference layer; read outside mu during pick setup.
+	nativePreference atomic.Bool
+	// executorLookup resolves provider executors for protocol-family
+	// classification. It is called without holding mu because it acquires
+	// the manager's own lock.
+	executorLookup func(string) (ProviderExecutor, bool)
 }
 
 // providerScheduler stores auth metadata and model shards for a single provider.
@@ -158,7 +166,7 @@ func restoreReadyViewCursors(view *readyView, state readyViewCursorState) {
 // newAuthScheduler constructs an empty scheduler configured for the supplied selector strategy.
 func newAuthScheduler(selector Selector) *authScheduler {
 	weighted := UnwrapWeightedRoundRobinSelector(selector)
-	return &authScheduler{
+	scheduler := &authScheduler{
 		strategy:            selectorStrategy(selector),
 		weightedSelector:    weighted,
 		providers:           make(map[string]*providerScheduler),
@@ -167,11 +175,13 @@ func newAuthScheduler(selector Selector) *authScheduler {
 		mixedCursors:        make(map[string]int),
 		mixedWeightedStates: make(map[string]*smoothWeightedState),
 	}
+	scheduler.nativePreference.Store(selectorHasNativeProtocolPreference(selector))
+	return scheduler
 }
 
 // selectorStrategy maps a selector implementation to the scheduler semantics it should emulate.
 func selectorStrategy(selector Selector) schedulerStrategy {
-	switch selector.(type) {
+	switch unwrapNativeProtocolPreference(selector).(type) {
 	case *FillFirstSelector:
 		return schedulerStrategyFillFirst
 	case *WeightedRoundRobinSelector:
@@ -192,6 +202,7 @@ func (s *authScheduler) setSelector(selector Selector) {
 	defer s.mu.Unlock()
 	s.strategy = selectorStrategy(selector)
 	s.weightedSelector = UnwrapWeightedRoundRobinSelector(selector)
+	s.nativePreference.Store(selectorHasNativeProtocolPreference(selector))
 	clear(s.mixedCursors)
 	clear(s.mixedWeightedStates)
 }
@@ -573,6 +584,18 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	modelKey := canonicalModelLookupKey(model)
 
+	// Resolve executors before taking mu: the lookup acquires the manager lock,
+	// which must never nest under the scheduler lock. One lookup per provider
+	// serves every candidate of that provider.
+	var familyExecutors map[string]ProviderExecutor
+	if len(normalized) > 1 && pinnedAuthID == "" && s.nativePreference.Load() && s.executorLookup != nil &&
+		len(nativeProtocolFamilyFormats(opts.SourceFormat)) > 0 {
+		familyExecutors = make(map[string]ProviderExecutor, len(normalized))
+		for _, providerKey := range normalized {
+			familyExecutors[providerKey], _ = s.executorLookup(providerKey)
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strategy == schedulerStrategyCurrent {
@@ -643,6 +666,13 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		return nil, "", wrapImageGenerationNoCandidateError(s.mixedUnavailableErrorLocked(normalized, model, predicate), eligibility, tried, func() bool {
 			return s.hasImageGenerationDisabledCandidateLocked(normalized, eligibility, model, tried, pinnedAuthID)
 		})
+	}
+
+	// Same-protocol-family tie-break within the highest ready priority tier.
+	// Each provider shard keeps its own rotation cursor, so narrowing the
+	// predicate never resets another family's rotation.
+	if preferred := s.nativeProtocolFamilyPredicateLocked(opts, model, bestPriority, candidateShards, predicate, familyExecutors); preferred != nil {
+		predicate = preferred
 	}
 
 	if strategy == schedulerStrategyFillFirst {
@@ -889,6 +919,35 @@ func scheduledAuthPredicate(eligibility authSelectionEligibility, model string, 
 		}
 		return true
 	}
+}
+
+// nativeProtocolFamilyPredicateLocked narrows the base predicate to candidates
+// whose upstream protocol family matches the request entry protocol, within the
+// given priority tier. It returns nil when no preference applies or no
+// same-family candidate is ready, keeping the full pool as the fallback.
+// Executors must be resolved by the caller before holding mu.
+func (s *authScheduler) nativeProtocolFamilyPredicateLocked(opts cliproxyexecutor.Options, model string, priority int, shards []*modelScheduler, base func(*scheduledAuth) bool, executors map[string]ProviderExecutor) func(*scheduledAuth) bool {
+	acceptable := nativeProtocolFamilyFormats(opts.SourceFormat)
+	if len(acceptable) == 0 || executors == nil {
+		return nil
+	}
+	preferred := func(entry *scheduledAuth) bool {
+		if entry == nil || entry.auth == nil || !base(entry) {
+			return false
+		}
+		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(entry.auth))
+		return acceptable[nativeProtocolUpstreamFormat(entry.auth, providerKey, executors[providerKey], model, opts)]
+	}
+	for _, shard := range shards {
+		if shard == nil {
+			continue
+		}
+		bucket := shard.readyByPriority[priority]
+		if bucket != nil && bucket.all.pickFirst(preferred) != nil {
+			return preferred
+		}
+	}
+	return nil
 }
 
 // normalizeProviderKeys lowercases, trims, and de-duplicates provider keys while preserving order.

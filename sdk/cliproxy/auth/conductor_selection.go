@@ -130,9 +130,11 @@ func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
 }
 
 func isBuiltInSelector(selector Selector) bool {
-	switch selector.(type) {
+	switch sel := selector.(type) {
 	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector:
 		return true
+	case *NativeProtocolPreferenceSelector:
+		return sel != nil && isBuiltInSelector(sel.fallback)
 	default:
 		return false
 	}
@@ -953,6 +955,7 @@ func (m *Manager) SetSelector(selector Selector) {
 	m.selectorGeneration.Add(1)
 	m.mu.Unlock()
 
+	SetNativeProtocolExecutorLookup(selector, m.Executor)
 	if oldSelector != nil {
 		if stoppable, ok := oldSelector.(StoppableSelector); ok {
 			stoppable.Stop()
@@ -1260,7 +1263,7 @@ func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Conte
 	if !ok || affinity == nil || (!affinity.rebindOnQuotaOnly && !affinity.rebindNeverForModel(routeModel)) || len(affinityCandidates) == 0 {
 		return nil
 	}
-	if _, weighted := affinity.fallback.(*WeightedRoundRobinSelector); weighted {
+	if _, weighted := unwrapNativeProtocolPreference(affinity.fallback).(*WeightedRoundRobinSelector); weighted {
 		affinityCandidates = positiveWeightAuths(affinityCandidates)
 	}
 	cfg := m.runtimeConfigSnapshot()
@@ -2752,9 +2755,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	targetKey := canonicalSchedulingProvider(provider)
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
-	_, weighted := selector.(*WeightedRoundRobinSelector)
+	_, weighted := unwrapNativeProtocolPreference(selector).(*WeightedRoundRobinSelector)
 	if hasAffinity && affinitySelector != nil {
-		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
+		_, weighted = unwrapNativeProtocolPreference(affinitySelector.fallback).(*WeightedRoundRobinSelector)
 	}
 	trackPinnedAccounting := pinnedAuthID != "" && weighted
 	var accountingCandidates, affinityCandidates []*Auth
@@ -2871,6 +2874,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx = withNativeProtocolRouteModel(selectorCtx, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
@@ -3313,9 +3317,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	registryRef := registry.GetGlobalRegistry()
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
-	_, weighted := selector.(*WeightedRoundRobinSelector)
+	_, weighted := unwrapNativeProtocolPreference(selector).(*WeightedRoundRobinSelector)
 	if hasAffinity && affinitySelector != nil {
-		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
+		_, weighted = unwrapNativeProtocolPreference(affinitySelector.fallback).(*WeightedRoundRobinSelector)
 	}
 	trackPinnedAccounting := pinnedAuthID != "" && weighted
 	var accountingCandidates, affinityCandidates []*Auth
@@ -3442,6 +3446,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx = withNativeProtocolRouteModel(selectorCtx, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
@@ -3498,7 +3503,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
-		if _, bareWeighted := selector.(*WeightedRoundRobinSelector); bareWeighted {
+		if _, bareWeighted := unwrapNativeProtocolPreference(selector).(*WeightedRoundRobinSelector); bareWeighted {
 			// Match the scheduler's single-provider transport preference after
 			// excluding providers without an executor.
 			singleProvider := ""
@@ -3696,11 +3701,11 @@ func authCoolingSummary(auth *Auth, model string, next time.Time, now time.Time)
 }
 
 func selectorExcludesZeroWeight(selector Selector) bool {
-	if _, weighted := selector.(*WeightedRoundRobinSelector); weighted {
+	if _, weighted := unwrapNativeProtocolPreference(selector).(*WeightedRoundRobinSelector); weighted {
 		return true
 	}
 	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
-		_, weighted := affinity.fallback.(*WeightedRoundRobinSelector)
+		_, weighted := unwrapNativeProtocolPreference(affinity.fallback).(*WeightedRoundRobinSelector)
 		return weighted
 	}
 	return false
